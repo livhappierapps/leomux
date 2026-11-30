@@ -21,7 +21,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 export function decode(line: Buffer): ServerMessage {
-  const m: unknown = JSON.parse(line.toString('utf8'));
+  const m: unknown = JSON.parse(Buffer.from(line.buffer, line.byteOffset, line.length).toString('utf8'));
   if (!isObject(m) || typeof m.type !== 'string') throw Error('Invalid NDJSON message');
   const stringFields: Record<string, string[]> = {
     proposed: ['id', 'cmd', 'reason', 'nonce', 'cmd_hash', 'session_id'],
@@ -44,17 +44,28 @@ export function decode(line: Buffer): ServerMessage {
   if (m.type === 'exit' && typeof m.code !== 'number') throw Error('Invalid exit');
   return m as ServerMessage;
 }
+// Hermes (React Native) ignores Symbol.species, so Buffer#subarray returns a plain
+// Uint8Array whose toString() is "123,34,..." rather than UTF-8 text. Always build
+// real Buffer views explicitly so decoding works on-device exactly like in Node.
+function view(bytes: Buffer, start: number, end: number): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset + start, end - start);
+}
 export class Framer {
   private bytes: Buffer = Buffer.alloc(0);
+  /** Non-JSON lines (e.g. a stray banner/log) are skipped and counted, never parsed as commands. */
+  skipped = 0;
   feed(chunk: Uint8Array): ServerMessage[] {
     this.bytes = Buffer.concat([this.bytes, Buffer.from(chunk)]);
     const messages: ServerMessage[] = [];
     let end: number;
     while ((end = this.bytes.indexOf(10)) >= 0) {
       if (end + 1 > MAX_LINE) throw Error('NDJSON message too large');
-      const line = this.bytes.subarray(0, end);
-      this.bytes = this.bytes.subarray(end + 1);
-      if (line.toString('utf8').trim()) messages.push(decode(line));
+      const line = view(this.bytes, 0, end);
+      this.bytes = view(this.bytes, end + 1, this.bytes.length);
+      const text = line.toString('utf8').replace(/^\uFEFF/, '').trim();
+      if (!text) continue;
+      try { messages.push(decode(line)); }
+      catch (error) { if (error instanceof SyntaxError) { this.skipped++; continue; } throw error; }
     }
     if (this.bytes.length > MAX_LINE) throw Error('NDJSON message too large');
     return messages;

@@ -21,3 +21,22 @@ test('native approval payload fields roundtrip without executing anything', () =
     nonce: '01'.repeat(32), cmd_hash: '02'.repeat(32), session_id: '03'.repeat(16), deadline: 99999, timeout: 60 };
   assert.deepEqual(new Framer().feed(Buffer.from(encode(proposal))), [proposal]);
 });
+test('Hermes-style subarray (plain Uint8Array result) still decodes UTF-8 lines', () => {
+  // On Hermes, Buffer#subarray returns a plain Uint8Array whose toString() is "123,34,...".
+  const proto = Buffer.prototype as unknown as { subarray: (s?: number, e?: number) => Uint8Array };
+  const original = proto.subarray;
+  proto.subarray = function (this: Uint8Array, s?: number, e?: number) {
+    return new Uint8Array(this.buffer, this.byteOffset, this.length).subarray(s, e);
+  };
+  try {
+    const data = Buffer.from(encode({ type: 'output', id: 'a', stream: 'pty', data: '\u001b[0;32mok; é\u001b[0m' }) + encode({ type: 'pong' }));
+    const f = new Framer(); const messages = [];
+    for (let i = 0; i < data.length; i += 7) messages.push(...f.feed(Uint8Array.prototype.slice.call(data, i, i + 7)));
+    assert.deepEqual(messages, [{ type: 'output', id: 'a', stream: 'pty', data: '\u001b[0;32mok; é\u001b[0m' }, { type: 'pong' }]);
+  } finally { proto.subarray = original; }
+});
+test('stray non-JSON lines and CRLF are skipped, not fatal', () => {
+  const f = new Framer();
+  assert.deepEqual(f.feed(Buffer.from('Leo server is running; ok\r\n' + encode({ type: 'pong' }).replace('\n', '\r\n'))), [{ type: 'pong' }]);
+  assert.equal(f.skipped, 1);
+});
